@@ -78,8 +78,35 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 
+#include <stdio.h>
+
+#include "dpif.h"
+#include "dpif-provider.h"
+#include "ofproto-dpif.h"
+#include "odp-execute.h"
+#include "flow.h"
+#include "lib/dpif.h"
+#include "netlink.h"
+#include "odp-util.h"
+#include "odp-execute.h"
+#include "ofproto-dpif.h"
+#include "openvswitch/flow.h"
+#include <poll.h>
+#include "dpif-netdev.h"
+
+/* ============================================================
+ * Inline ODP helpers (if not linked from libopenvswitch)
+ * ============================================================ */
+
+#ifndef PMD_ID_NULL
+#define PMD_ID_NULL UINT32_MAX
+#endif
+#define QOS_IPC_PATH "/tmp/qos_lab.sock"
+
+#define ETH_ADDR_LEN 6
+
 VLOG_DEFINE_THIS_MODULE(ofproto);
-static pthread_t qos_ipc_thread;
+//static pthread_t qos_ipc_thread;
 
 COVERAGE_DEFINE(ofproto_flush);
 COVERAGE_DEFINE(ofproto_packet_out);
@@ -87,6 +114,43 @@ COVERAGE_DEFINE(ofproto_queue_req);
 COVERAGE_DEFINE(ofproto_recv_openflow);
 COVERAGE_DEFINE(ofproto_reinit_ports);
 COVERAGE_DEFINE(ofproto_update_port);
+
+static inline void
+odp_put_in_port_key__(struct ofpbuf *buf, uint32_t port)
+{
+    nl_msg_put_u32(buf, OVS_KEY_ATTR_IN_PORT, port);
+}
+
+// IN_PORT için key ve maske aynı formatta kullanılır
+static inline void
+odp_put_in_port_mask__(struct ofpbuf *buf, uint32_t port)
+{
+    nl_msg_put_u32(buf, OVS_KEY_ATTR_IN_PORT, port);
+}
+
+static inline void
+odp_put_output_action__(struct ofpbuf *buf, uint32_t port)
+{
+    nl_msg_put_u32(buf, OVS_ACTION_ATTR_OUTPUT, port);
+}
+
+static inline void
+qos_odp_put_in_port_key(struct ofpbuf *buf, uint32_t port)
+{
+    VLOG_DBG("[QoS-LAB] in_port key added: %u", port);
+    odp_put_in_port_key__(buf, port);   // ✅ yukarıdaki fonksiyon çağrılır
+}
+
+static inline void
+qos_odp_put_output_action(struct ofpbuf *buf, uint32_t port)
+{
+    VLOG_DBG("[QoS-LAB] output action added: %u", port);
+    odp_put_output_action__(buf, port); // ✅ yukarıdaki fonksiyon çağrılır
+}
+
+extern void qos_lab_trigger_telemetry_from_ipc(size_t payload_len);
+extern void qos_lab_request_flush_from_ipc(void);   /* dpif-netdev flush isteği */
+
 
 /* Default fields to use for prefix tries in each flow table, unless something
  * else is configured. */
@@ -524,8 +588,12 @@ qos_lab_cb(struct unixctl_conn *c, int argc OVS_UNUSED,
     VLOG_INFO("[LAB] QoS LAB (OpenFlow Mode) starting on %s", br);
 
     // 🔹 Flow kuralları ekle: port1 → port2 ve port2 → port1 yönlü trafik
-    (void) qos_add_flow_openflow(br, "in_port=1,actions=output:2");
-    (void) qos_add_flow_openflow(br, "in_port=2,actions=output:1");
+// 🔹 Flow kuralları ekle: port1 → port2 ve port2 → port1 yönlü trafik
+    (void) qos_add_flow_openflow(br,
+    "in_port=1,dl_type=0x0800,nw_src=10.0.0.1,nw_dst=10.0.0.2,actions=output:2");
+
+    (void) qos_add_flow_openflow(br,
+    "in_port=2,dl_type=0x0800,nw_src=10.0.0.2,nw_dst=10.0.0.1,actions=output:1");
 
     // 🔹 Her iki porta QoS (HTB) uygula
     (void) qos_set_htb_ovsdb(br, "p1");
@@ -542,7 +610,7 @@ qos_lab_cb(struct unixctl_conn *c, int argc OVS_UNUSED,
         "QoS LAB done (OpenFlow Mode, OVS 3.3.7 – SAFE v12, cleanup disabled for compatibility).");
 }
 /* =================== QoS LAB IPC (UNIX SOCKET) =================== */
-#ifndef OVS_UNUSED
+/*#ifndef OVS_UNUSED
 #define OVS_UNUSED __attribute__((__unused__))
 #endif
 extern int qos_add_flow_openflow(const char *bridge, const char *flow);
@@ -553,7 +621,7 @@ static pthread_t qos_ipc_thread;    // 🔹 Global thread değişkeni
 #define SOCKET_PATH "/tmp/qos_lab.sock"
 
 /* =================== QoS LAB IPC THREAD =================== */
-static void *qos_lab_ipc_thread(void *arg OVS_UNUSED)
+/*static void *qos_lab_ipc_thread(void *arg OVS_UNUSED)
 {
     int listenfd, connfd;
     struct sockaddr_un addr;
@@ -634,7 +702,460 @@ static void *qos_lab_ipc_thread(void *arg OVS_UNUSED)
     // Bu kısma normalde erişilmez
     close(listenfd); 
     return NULL;
+}*/
+
+/* ============================================================
+ * QoS-LAB v13.11 (OVS 3.3.7 – Exact match, mask yok, Ethernet key fixed)
+ * ============================================================ */
+
+/* ============================================================
+ * Güvenli reply yardımcıları
+ * ============================================================ */
+static inline void reply_ok_safe(struct unixctl_conn *conn, const char *msg) {
+    if (conn) unixctl_command_reply(conn, msg);
 }
+static inline void reply_err_safe(struct unixctl_conn *conn, const char *msg) {
+    if (conn) unixctl_command_reply_error(conn, msg);
+}
+
+/* ============================================================
+ * DPIF tutucu
+ * ============================================================ */
+static struct dpif *
+qos_lab_get_dpif(const char *br_name)
+{
+    struct ofproto *ofp = ofproto_lookup(br_name);
+    if (!ofp) {
+        VLOG_ERR("[QoS-LAB] Bridge not found: %s", br_name);
+        return NULL;
+    }
+    struct ofproto_dpif *ofp_dp = CONTAINER_OF(ofp, struct ofproto_dpif, up);
+    if (!ofp_dp || !ofp_dp->backer || !ofp_dp->backer->dpif) {
+        VLOG_ERR("[QoS-LAB] backer->dpif NULL");
+        return NULL;
+    }
+    return ofp_dp->backer->dpif;
+}
+
+/* ============================================================
+ * Port çözümleme
+ * ============================================================ */
+static bool
+lookup_odp_port(struct dpif *dpif, const char *ifname, odp_port_t *out_port)
+{
+    struct dpif_port dpifp;
+    int err = dpif_port_query_by_name(dpif, ifname, &dpifp);
+    if (!err) {
+        *out_port = dpifp.port_no;
+        VLOG_INFO("[QoS-LAB] %s → ODP %"PRIu32, ifname, *out_port);
+        dpif_port_destroy(&dpifp);
+        return true;
+    }
+    VLOG_ERR("[QoS-LAB] dpif_port_query_by_name(%s) failed: %s",
+             ifname, ovs_strerror(err));
+    return false;
+}
+
+/* ============================================================
+ * QoS-LAB v13.34 — Minimal (recirc_id + packet_type + in_port + ethernet)
+ * Fixes:
+ *  - pmd_id = PMD_ID_NULL
+ *  - packet_type as be32 (PT_ETH)
+ *  - pre-put debug dumps (key/actions)
+ * ============================================================ */
+void
+qos_lab_v13_add(struct unixctl_conn *conn, int argc OVS_UNUSED,
+                const char **argv OVS_UNUSED, void *aux OVS_UNUSED)
+{
+    const char *br     = "br0";
+    const char *in_if  = "veth0";
+    const char *out_if = "veth1";
+
+    struct dpif *dpif = qos_lab_get_dpif(br);
+    if (!dpif) { reply_err_safe(conn, "Bridge not found / dpif NULL"); return; }
+
+    odp_port_t in_p, out_p;
+    if (!lookup_odp_port(dpif, in_if,  &in_p))  { reply_err_safe(conn, "Input port not found");  return; }
+    if (!lookup_odp_port(dpif, out_if, &out_p)) { reply_err_safe(conn, "Output port not found"); return; }
+
+    VLOG_INFO("[QoS-LAB] Adding MIN flow (in:%s -> out:%s)", in_if, out_if);
+
+    /* ---------- key ---------- */
+    struct ofpbuf key_buf;
+    ofpbuf_init(&key_buf, 128);
+
+    nl_msg_put_u32(&key_buf,  OVS_KEY_ATTR_RECIRC_ID, 0);
+    /* PACKET_TYPE: PT_ETH (be32) */
+    nl_msg_put_be32(&key_buf, OVS_KEY_ATTR_PACKET_TYPE, htonl(PT_ETH));
+
+    odp_put_in_port_key__(&key_buf, in_p);
+
+    /* Ethernet header (dummy but required) */
+    struct ovs_key_ethernet eth_key = {
+        .eth_src = (struct eth_addr){0,0,0,0,0,0},
+        .eth_dst = (struct eth_addr){0,0,0,0,0,0},
+    };
+    nl_msg_put_unspec(&key_buf, OVS_KEY_ATTR_ETHERNET, &eth_key, sizeof eth_key);
+
+    /* ---------- actions ---------- */
+    struct ofpbuf act_buf;
+    ofpbuf_init(&act_buf, 64);
+    odp_put_output_action__(&act_buf, out_p);
+
+    /* ---------- DEBUG: dump key/actions before put ---------- */
+    {
+        struct ds skey = DS_EMPTY_INITIALIZER;
+        odp_flow_format((const struct nlattr *)key_buf.data, key_buf.size,
+                        NULL, 0, NULL, &skey, true);
+        VLOG_INFO("[QoS-LAB-DUMP] KEY: %s", ds_cstr(&skey));
+        ds_destroy(&skey);
+
+     /* Manual hex dump of actions (safe for all OVS versions) */
+        struct ds sact = DS_EMPTY_INITIALIZER;
+        ds_put_cstr(&sact, "0x");
+        for (size_t i = 0; i < act_buf.size; i++) {
+        ds_put_format(&sact, "%02x", ((uint8_t *)act_buf.data)[i]);
+    }
+        VLOG_INFO("[QoS-LAB-DUMP] ACT(hex): %s", ds_cstr(&sact));
+        ds_destroy(&sact);
+    }
+
+    /* ---------- flow_put (pmd_id = PMD_ID_NULL!) ---------- */
+    struct dpif_flow_stats stats;
+    memset(&stats, 0, sizeof stats);
+
+    int err = dpif_flow_put(
+        dpif, DPIF_FP_CREATE | DPIF_FP_MODIFY,
+        (const struct nlattr *) key_buf.data, key_buf.size,
+        NULL, 0,                                  /* no mask → exact */
+        (const struct nlattr *) act_buf.data, act_buf.size,
+        NULL, PMD_ID_NULL,                        /* <<< önemli değişiklik */
+        &stats
+    );
+
+    if (!err) {
+        VLOG_INFO("[QoS-LAB] ✅ Flow added OK pkts=%"PRIu64" bytes=%"PRIu64,
+                  stats.n_packets, stats.n_bytes);
+        reply_ok_safe(conn, "Flow added successfully");
+    } else {
+        VLOG_ERR("[QoS-LAB] ❌ dpif_flow_put failed: %s", ovs_strerror(err));
+        reply_err_safe(conn, ovs_strerror(err));
+    }
+
+    ofpbuf_uninit(&key_buf);
+    ofpbuf_uninit(&act_buf);
+}
+
+/* ============================================================
+ * Flow istatistikleri
+ * ============================================================ */
+void
+qos_lab_v13_stats(struct unixctl_conn *conn, int argc OVS_UNUSED,
+                  const char **argv OVS_UNUSED, void *aux OVS_UNUSED)
+{
+    const char *br = "br0";
+    struct dpif *dpif = qos_lab_get_dpif(br);
+    if (!dpif) { reply_err_safe(conn, "Bridge not found / dpif NULL"); return; }
+
+    struct dpif_flow_dump *dump = dpif_flow_dump_create(dpif, false, false);
+    struct dpif_flow_dump_thread *thr = dpif_flow_dump_thread_create(dump);
+    struct dpif_flow flows[16];
+    int n, idx = 0;
+
+    while ((n = dpif_flow_dump_next(thr, flows, ARRAY_SIZE(flows))) > 0) {
+        for (int i = 0; i < n; i++) {
+            idx++;
+            VLOG_INFO("[QoS-LAB][FLOW %d] pkts=%"PRIu64" bytes=%"PRIu64,
+                      idx, flows[i].stats.n_packets, flows[i].stats.n_bytes);
+        }
+    }
+
+    dpif_flow_dump_thread_destroy(thr);
+    dpif_flow_dump_destroy(dump);
+    reply_ok_safe(conn, "Flow stats logged");
+}
+
+/* ============================================================
+ * QoS-LAB IPC THREAD (tek tetikleme, güvenli close)
+ * ============================================================ */
+
+ /* =================== QoS LAB IPC HEADER / BASE64 / IPC THREAD =================== */
+
+struct qos_ipc_hdr {     
+    char type[16];   /* PACKET / IMAGE / AUDIO */
+    char name[256];  /* optional */
+    char enc[8];     /* none / b64 */
+    size_t len;      /* payload length */
+};
+
+/* base64 */
+static int b64_index(int c) {   // Base64 karakterinin indeksini döndür
+    if (c >= 'A' && c <= 'Z') return c - 'A';     // A-Z: 0-25
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;   // a-z: 26-51
+    if (c >= '0' && c <= '9') return c - '0' + 52;  // 0-9: 52-61
+    if (c == '+') return 62;       
+    if (c == '/') return 63;    
+    return -1;
+}
+
+static bool base64_decode(const char *src, size_t slen,    
+                          uint8_t *dst, size_t *out_len)     // Base64 çözümleme
+{
+    size_t i = 0, j = 0;
+    int val = 0, valb = -8;
+    for (; i < slen; i++) {
+        unsigned char c = src[i];
+        if (c == '=') break;
+        int idx = b64_index(c);
+        if (idx < 0) continue;
+        val = (val << 6) + idx;
+        valb += 6;
+        if (valb >= 0) {
+            dst[j++] = (uint8_t)((val >> valb) & 0xFF);
+            valb -= 8;
+        }
+    }
+    *out_len = j;
+    return true;
+}
+
+static void trim_crlf(char *s)    // Satır sonu karakterlerini kırp
+{
+    size_t len = strlen(s);
+    while (len && (s[len-1] == '\r' || s[len-1] == '\n')) {
+        s[--len] = '\0';
+    }
+}
+
+static bool parse_header_line(const char *line, struct qos_ipc_hdr *h)   // IPC başlık satırını ayrıştır
+{
+    memset(h, 0, sizeof *h);
+    const char *p = line;
+
+    while (*p) {
+        while (*p == ' ' || *p == '\t') p++;
+
+        const char *key = p;     
+        const char *eq = strchr(p, '=');   
+        if (!eq) break;
+
+        const char *val = eq + 1;     // Değer başlangıcı
+        const char *sep = strchr(val, ';');     // Sonraki anahtar için ayırıcı
+
+        size_t klen = (size_t)(eq - key);    // Anahtar uzunluğu
+        size_t vlen = sep ? (size_t)(sep - val) : strlen(val);   // Değer uzunluğu
+
+        if (klen == 4 && !strncmp(key, "TYPE", 4)) {
+            snprintf(h->type, sizeof h->type, "%.*s", (int)vlen, val);
+        } else if (klen == 4 && !strncmp(key, "NAME", 4)) {
+            snprintf(h->name, sizeof h->name, "%.*s", (int)vlen, val);
+        } else if (klen == 3 && !strncmp(key, "ENC", 3)) {
+            snprintf(h->enc, sizeof h->enc, "%.*s", (int)vlen, val);
+        } else if (klen == 3 && !strncmp(key, "LEN", 3)) {
+            char tmp[32];
+            snprintf(tmp, sizeof tmp, "%.*s", (int)vlen, val);
+            h->len = atoll(tmp);
+        }
+
+        if (!sep) break;
+        p = sep + 1;
+    }
+
+    return h->type[0] != '\0';
+}
+
+extern void qos_lab_trigger_telemetry_from_ipc(size_t payload_len);
+
+/* PACKET handler */
+static void qos_handle_packet(const uint8_t *data, size_t len)  //payload uzunluğu
+{
+    VLOG_INFO("[QoS-LAB][IPC] PACKET len=%"PRIu64, (uint64_t)len);  
+    qos_lab_trigger_telemetry_from_ipc(len);   // Telemetri tetikleme
+}
+
+/* Save binary */
+static void qos_save_bin(const char *path, const uint8_t *p, size_t n)  // Dosyaya ikili veri kaydet
+{
+    FILE *f = fopen(path, "wb");   // fopen() → dosyayı yazma modunda aç
+    if (!f) {
+        VLOG_ERR("[QoS-LAB][IPC] save failed: %s", path);
+        return;
+    }
+    fwrite(p, 1, n, f);  // fwrite() → dosyaya yaz
+    fclose(f);
+}
+
+/* IMAGE/AUDIO handler */
+/* IMAGE/AUDIO/VIDEO handler */
+static void qos_handle_binary(const char *type, const char *name,
+                              const uint8_t *data, size_t len)
+{
+    // ... loglama kısımları aynı kalsın ...
+
+    char path[512];
+    // DÜZELTME: Artık sabit isim değil, Python'dan gelen "name"i kullanıyoruz.
+    // Örn: /tmp/tatil_videosu.mp4 olarak kaydedilecek.
+    if (name && *name) {
+        snprintf(path, sizeof path, "/tmp/%s", name);
+    } else {
+        // İsim gelmezse yedek isim
+        snprintf(path, sizeof path, "/tmp/qos_lab_last_%s.bin", type);
+    }
+
+    qos_save_bin(path, data, len);
+    VLOG_INFO("[QoS-LAB] Saved to %s", path); 
+}
+
+/* --- QoS-LAB CTRL helper'ları (key=value parse) --- */
+static bool kv_extract_u64(const char *buf, const char *key, uint64_t *out) {
+    const char *p = strstr(buf, key);
+    if (!p) return false;
+    p += strlen(key);
+    if (*p != '=') return false;
+    char *end = NULL;
+    uint64_t v = strtoull(p + 1, &end, 10);
+    if (end == p + 1) return false;
+    *out = v;
+    return true;
+}
+static bool kv_extract_bool01(const char *buf, const char *key, bool *out) {
+    const char *p = strstr(buf, key);
+    if (!p) return false;
+    p += strlen(key);
+    if (*p != '=') return false;
+    int v = atoi(p + 1);
+    *out = (v != 0);
+    return true;
+}
+
+/* dpif-netdev.c’de tanımlı global scheduler ayarları */
+extern uint64_t qos_sched_congestion_threshold;
+extern bool qos_sched_strict_on_congestion;
+extern bool qos_sched_drop_be_on_congestion;
+
+
+static void qos_handle_ctrl(const uint8_t *data, size_t len)
+{
+    char *s = xmalloc(len + 1);
+    memcpy(s, data, len);
+    s[len] = '\0';
+
+    uint64_t th;
+    bool b;
+    bool changed = false;
+
+    if (kv_extract_u64(s, "th", &th)) {
+        qos_sched_congestion_threshold = th;
+        changed = true;
+    }
+    if (kv_extract_bool01(s, "strict", &b)) {
+        qos_sched_strict_on_congestion = b;
+        changed = true;
+    }
+    if (kv_extract_bool01(s, "drop_be", &b)) {
+        qos_sched_drop_be_on_congestion = b;
+        changed = true;
+    }
+
+    if (changed) {
+        VLOG_INFO("[QoS-LAB][IPC][CTRL] th=%"PRIu64" strict=%d drop_be=%d",
+                  qos_sched_congestion_threshold,
+                  qos_sched_strict_on_congestion ? 1 : 0,
+                  qos_sched_drop_be_on_congestion ? 1 : 0);
+    } else {
+        VLOG_INFO("[QoS-LAB][IPC][CTRL] no-change payload=\"%s\"", s);
+    }
+    free(s);
+}
+
+/* ======================== IPC THREAD ======================== */
+static void *qos_lab_ipc_thread(void *unused)
+{
+    int srv = socket(AF_UNIX, SOCK_STREAM, 0);  ///socket() → soket oluştur.
+    if (srv < 0) return NULL;
+
+    unlink("/tmp/qos_lab.sock");  //unlink() → eski dosyayı sil.
+
+    struct sockaddr_un a;  //Unix soket adres bilgilerini tutan özel veri yapısı
+    memset(&a, 0, sizeof a);
+    a.sun_family = AF_UNIX;  //adres ailesini AF_UNIX olarak ayarla.
+    strcpy(a.sun_path, "/tmp/qos_lab.sock");
+
+    bind(srv, (struct sockaddr *)&a, sizeof a);  //bind() → soketi adrese bağla.
+    listen(srv, 16);  //listen() → soketi dinlemeye başla.
+
+    chmod("/tmp/qos_lab.sock", 0666);  //chmod() → dosya izinlerini ayarla.
+    VLOG_INFO("[QoS-LAB][IPC] listening on /tmp/qos_lab.sock");
+
+    while (1) {
+        int fd = accept(srv, NULL, NULL);  //accept() → bağlantıyı kabul et.
+        if (fd < 0) continue;
+
+        /* read all */
+        char *buf = NULL;
+        size_t cap = 0, len = 0;  
+
+        while (1) {
+            if (cap < len + 4096) {
+                cap = cap ? cap * 2 : 8192;
+                buf = xrealloc(buf, cap);
+            }
+            ssize_t n = recv(fd, buf + len, 4096, 0);
+            if (n > 0) { len += n; continue; }
+            break;
+        }
+        close(fd);
+        if (!buf) continue;
+        buf[len] = 0;
+
+        char *sep = strstr(buf, "\n\n");   // Başlık ve içeriği ayırmak için çift yeni satır araması
+        if (!sep) { free(buf); continue; }
+
+        *sep = 0;  // İki yeni satır karakterini ayır
+        char *header = buf;  // Başlık kısmı
+        char *payload = sep + 2;                // İçerik kısmı
+        size_t payload_len = len - (payload - buf);
+
+        struct qos_ipc_hdr H;  // IPC başlık yapısı
+        if (!parse_header_line(header, &H)) {  // Başlık ayrıştırılamadıysa
+            free(buf); continue;
+        }
+
+                /* 0) FLUSH: önce bunu yakala (hemen dön) */
+        if (!strcmp(H.type, "FLUSH")) {
+            qos_lab_request_flush_from_ipc();
+            VLOG_INFO("[QoS-LAB][IPC] FLUSH requested");
+            free(buf);
+            continue;
+        }
+
+        /* 1) PACKET */
+        if (!strcmp(H.type, "PACKET")) {
+            qos_handle_packet((uint8_t *)payload, payload_len);
+        }
+        /* 2) IMAGE/AUDIO/VIDEO (b64) */
+        else if (!strcmp(H.type,"IMAGE") || !strcmp(H.type,"AUDIO") || !strcmp(H.type,"VIDEO")) {
+            size_t out = 0;
+            uint8_t *raw = xmalloc(payload_len);
+            base64_decode(payload, payload_len, raw, &out);
+            qos_handle_binary(H.type, H.name, raw, out);
+            free(raw);
+        }
+        /* 3) CTRL */
+        else if (!strcmp(H.type, "CTRL")) {
+            qos_handle_ctrl((const uint8_t *)payload, payload_len);
+        }
+
+
+        free(buf);
+    }
+    return NULL;
+}
+
+/* ============================================================
+ * INIT – Tek giriş noktası
+ * ============================================================ */
+
 void
 ofproto_init(const struct shash *iface_hints)
 {
@@ -661,6 +1182,8 @@ ofproto_init(const struct shash *iface_hints)
     }
 
     unixctl_command_register("qos/lab-start", "", 0, 0, qos_lab_cb, NULL);
+
+//    qos_lab_v13_init();  /* ✅ QoS-LAB v13 komutlarını kaydet */
     qos_lab_init();
     ofproto_unixctl_init();
 }
@@ -9806,11 +10329,29 @@ ofproto_set_vlan_limit(int vlan_limit)
 {
     flow_limit_vlans(vlan_limit);
 }
-static void qos_lab_init(void)
+/*static void qos_lab_init(void)
 {
     VLOG_INFO("[IPC] qos_lab_init() called");
 
     unixctl_command_register("qos/lab-start", "", 0, 0, qos_lab_cb, NULL);
     pthread_create(&qos_ipc_thread, NULL, qos_lab_ipc_thread, NULL);  // ✅ artık değişken tanımlı
     VLOG_INFO("[IPC] QoS-LAB IPC thread started");
+}*/
+
+///////////////////
+
+static void
+qos_lab_init(void)
+{
+    VLOG_INFO("[QoS-LAB v13.21] init");
+    unixctl_command_register("qos/lab/add",   "", 0, 0, qos_lab_v13_add,   NULL);
+    unixctl_command_register("qos/lab/stats", "", 0, 0, qos_lab_v13_stats, NULL);
+
+    pthread_t tid;
+    if (pthread_create(&tid, NULL, qos_lab_ipc_thread, NULL) == 0) {
+        pthread_detach(tid);
+        VLOG_INFO("[QoS-LAB] IPC thread started");
+    } else {
+        VLOG_ERR("[QoS-LAB] IPC thread start failed");
+    }
 }

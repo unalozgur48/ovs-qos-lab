@@ -180,6 +180,9 @@ struct dp_packet {
         struct pkt_metadata md;
         uint64_t data[DP_PACKET_CONTEXT_SIZE / 8];
     };
+    /* QoS-LAB: enqueue timestamp (ms) */
+    uint64_t qos_lab_enq_tstamp_ms;
+    uint8_t  qos_lab_class;   /* 0=VOICE, 1=VIDEO, 2=BE */
 };
 
 #if HAVE_AF_XDP

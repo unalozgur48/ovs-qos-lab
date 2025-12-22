@@ -87,8 +87,1201 @@
 #include "unixctl.h"
 #include "util.h"
 #include "uuid.h"
+#include <time.h>
+#include "timeval.h"
+#include <sys/resource.h>
+
+#include <linux/perf_event.h>
+#include <asm/unistd.h>
+#include <arpa/inet.h>
+#include <stdarg.h>
+
+
+void qos_lab_trigger_telemetry_from_ipc(size_t payload_len);  // QoS-LAB: IPC'den Telemetry Tetikleme Fonksiyonu
+
+void qos_lab_request_flush_from_ipc(void);  // QoS-LAB: IPC'den Flush İsteği Fonksiyonu
+
+ /* ============================================================
+ * QoS-LAB: MANUAL FLUSH REQUEST (only flush when requested)
+ * ============================================================ */
+static volatile bool qos_lab_flush_request = false;
+
+/* ============================================================
+ * QoS-LAB: FLUSH WINDOW (tek özet için pencere başlangıç/bitiş)
+ * ============================================================ */
+static struct {
+    bool active;  // pencere aktif mi
+    uint64_t start_ms;  // pencere başlangıç zamanı
+    uint64_t start_bytes;  // pencere başlangıç byte sayısı
+    struct rusage start_ru;   // pencere başlangıç kaynak kullanımı
+    uint64_t start_cycle;           // pencere başlangıç cycle sayacı
+} qos_win = {0};
+
+/* ofproto.c IPC handler burayı çağıracak */
+void   // QoS-LAB: IPC'den Flush İsteği Fonksiyonu
+qos_lab_request_flush_from_ipc(void)  
+{
+    qos_lab_flush_request = true;  // Flush isteğini işaretle
+}
+
+#include <stdlib.h>
+
+__attribute__((constructor))
+static void qos_lab_init_random_seed(void)
+{
+    srand(time(NULL));
+}
+
+#ifndef HAVE_OVS_CYCLES_H
+#include <time.h>
+#include <stdint.h>
+
+/* Basit cycle counter taklidi (ns cinsinden) */
+static inline uint64_t cycle_counter(void)  //Zamanlayıcı ile döngü sayacı taklidi yapar.
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + ts.tv_nsec;
+}
+
+/* CPU frekansını sabit 3.0GHz varsay (gerekirse değiştir) */
+static inline double get_cpu_frequency_ghz(void)
+{
+    return 3.0;
+}
+#endif
+/* ============================================================
+ * QoS-LAB: Tek seferlik telemetry tetik flag'i
+ * ============================================================ */
+volatile bool qos_lab_trigger_once = false;
 
 VLOG_DEFINE_THIS_MODULE(dpif_netdev);
+
+
+/* ==========================================================================
+ * QoS-LAB TELEMETRY MODULE (Unified & Optimized Structure)
+ * ========================================================================== */
+
+/* --- 1. VERİ YAPILARI VE GLOBAL DEĞİŞKENLER --- */
+
+struct qos_lab_telemetry {   
+    uint64_t total_pkts;
+    uint64_t total_bytes;
+    double avg_delay_ms;
+    double jitter_ms;
+    double rfc_1889_jitter;
+    double mos_score;
+    uint64_t last_timestamp_ms;
+
+    double kalman_latency;   /* Filtrelenmiş "Akıllı" Gecikme Sonucu */
+    double err_estimate;     /* Tahmin hatası (P) */
+    double q_process_noise;  /* Sistem gürültüsü (Q) - Sabit ayar */
+    double r_measure_noise;  /* Ölçüm gürültüsü (R) - Sabit ayar */
+
+    /* Queue Telemetry */
+    uint64_t queue_len;
+    uint64_t total_enqueued;
+    uint64_t total_dequeued;
+    double   avg_wait_ms;
+
+    /* Flow Telemetry */
+    char     proto_type[16];
+    char     src_ip[64];
+    char     dst_ip[64];
+    uint16_t src_port;
+    uint16_t dst_port;
+    char     action_type[16];
+    char     out_port_name[64];
+    uint32_t flow_hash;
+
+    /* IAT */
+    double last_arrival_ms;
+    double inter_arrival_ms;
+
+    /* Drop Telemetry */
+    uint64_t dropped_pkts;
+    uint64_t dropped_bytes;
+    double   drop_rate;
+
+    /* Per-class queue lens (aggregated) */
+    uint64_t q_voice_len;
+    uint64_t q_video_len;
+    uint64_t q_be_len;
+};
+
+struct qos_lab_cpu_telemetry {
+    double cpu_util;
+    double loop_latency_us;
+    double idle_ratio;
+    uint64_t ctx_switches;
+};
+
+struct qos_lab_mem_telemetry {
+    uint64_t rss_kb;
+    uint64_t vsz_kb;
+    uint64_t total_kb;
+    double   mem_util;
+};
+
+/* Global Değişkenler (Static Singleton) */
+static struct qos_lab_telemetry qos_lab_telemetry_global = {0};
+static struct qos_lab_cpu_telemetry qos_lab_cpu_telemetry_global = {0};
+static struct qos_lab_mem_telemetry qos_lab_mem_telemetry_global = {0};
+
+
+/* ===================== QoS-LAB Forward (egress) ===================== */
+static bool      qos_lab_forward_enabled = false;
+static odp_port_t qos_lab_forward_odp    = ODPP_NONE;
+
+/* Tek queue kapasitesi */
+#define QLAB_CAP    64
+/* Fiziksel queue sayısı */
+#define QLAB_QUEUES 8
+
+
+/* ============================================================
+ * QoS-LAB: Congestion Settings (GLOBAL DEFINITIONS)
+ * ofproto.c bunları kullanıyor -> burada TANIMLI olmalı
+ * ============================================================ */
+uint64_t qos_sched_congestion_threshold = 64 * 8; /* QLAB_CAP * QLAB_QUEUES */
+bool qos_sched_strict_on_congestion = true;
+bool qos_sched_drop_be_on_congestion = false;
+
+/* ============================================================
+ * QoS-LAB: Persistent queues – 8 physical queues (realistic mode)
+ * ============================================================ */
+
+/* Mantıksal sınıflar */
+enum qos_prio { PRIO_VOICE = 0, PRIO_VIDEO = 1, PRIO_BE = 2 };
+
+/* hdr_prio string (paketin header'dan çıkan gerçek sınıfı) */
+static inline const char *
+qos_lab_tag_from_prio(enum qos_prio pr)
+{
+    switch (pr) {
+    case PRIO_VOICE: return "V";
+    case PRIO_VIDEO: return "VI";
+    case PRIO_BE:
+    default: return "BE";
+    }
+}
+
+/* ============================================================
+ * QoS-LAB: Forward declarations (implicit declaration FIX)
+ * Bu prototypelar, fonksiyonlar daha aşağıda dursa bile
+ * derleyicinin imzasını bilmesini sağlar.
+ * ============================================================ */
+static void qos_lab_log_unified_telemetry(void);
+static void qos_lab_log_cpu_telemetry(void);
+static void qos_lab_log_mem_telemetry(void);
+static void qos_lab_cpu_ctx_stats(void);
+
+static void qos_lab_update_telemetry_from_wait(double wait_ms);
+
+static void qos_run_on_input(enum qos_prio pr, uint64_t pkt_bytes, uint64_t now_ms);
+static void qos_run_on_enq_ok(uint64_t pkt_bytes);
+static void qos_run_on_drop(uint64_t pkt_bytes);
+static void qos_run_on_deq(enum qos_prio pr, uint64_t pkt_bytes, double wait_ms, uint64_t now_ms);
+static void qos_run_sample_queue(uint64_t q_len, uint64_t qv, uint64_t qvi, uint64_t qbe);
+static void qos_run_emit_single_telemetry(const char *reason);
+
+struct qlab_ring {
+    struct dp_packet *buf[QLAB_CAP];
+    int head;
+    int tail;
+    int len;
+};
+
+/* 8 fiziksel queue: q[0]..q[7] */
+static struct qlab_ring qlab_q[QLAB_QUEUES] = {
+    { .head = 0, .tail = 0, .len = 0 },
+    { .head = 0, .tail = 0, .len = 0 },
+    { .head = 0, .tail = 0, .len = 0 },
+    { .head = 0, .tail = 0, .len = 0 },
+    { .head = 0, .tail = 0, .len = 0 },
+    { .head = 0, .tail = 0, .len = 0 },
+    { .head = 0, .tail = 0, .len = 0 },
+    { .head = 0, .tail = 0, .len = 0 },
+};
+
+/* Mantıksal gruplar: hangi index hangi sınıfa ait? */
+enum {
+    QIDX_VOICE_0 = 0,
+    QIDX_VOICE_1 = 1,
+    QIDX_VOICE_2 = 2,
+
+    QIDX_VIDEO_0 = 3,
+    QIDX_VIDEO_1 = 4,
+
+    QIDX_BE_0    = 5,
+    QIDX_BE_1    = 6,
+
+    QIDX_SCAV    = 7
+};
+
+static inline const char *
+qos_lab_tag_from_qidx(int qidx)
+{
+    switch (qidx) {
+    case QIDX_VOICE_0:
+    case QIDX_VOICE_1:
+    case QIDX_VOICE_2:
+        return "V";
+    case QIDX_VIDEO_0:
+    case QIDX_VIDEO_1:
+        return "VI";
+    case QIDX_BE_0:
+    case QIDX_BE_1:
+    case QIDX_SCAV:
+    default:
+        return "BE";
+    }
+}
+
+/* Header/classifier prio tag: V / VI / BE */
+static inline const char *
+qos_lab_hdr_tag(enum qos_prio pr)
+{
+    switch (pr) {
+    case PRIO_VOICE: return "V";
+    case PRIO_VIDEO: return "VI";
+    case PRIO_BE:
+    default:         return "BE";
+    }
+}
+
+/* Voice / video / BE için fiziksel queue zincirleri */
+static const int q_chain_voice[] = {
+    QIDX_VOICE_0, QIDX_VOICE_1, QIDX_VOICE_2,
+    QIDX_VIDEO_0, QIDX_VIDEO_1,
+    QIDX_BE_0, QIDX_BE_1,
+    QIDX_SCAV
+};
+
+static const int q_chain_video[] = {
+    QIDX_VIDEO_0, QIDX_VIDEO_1,
+    QIDX_BE_0, QIDX_BE_1,
+    QIDX_SCAV
+};
+
+static const int q_chain_be[] = {
+    QIDX_BE_0, QIDX_BE_1,
+    QIDX_SCAV
+};
+
+/* ENQ debug log açılsın mı? (default kapalı) */
+static bool qos_lab_debug_enq_log = true;
+
+static inline bool
+qlab_enq(struct qlab_ring *r, struct dp_packet *p)
+{
+    if (r->len >= QLAB_CAP) {
+        return false;
+    }
+
+    r->buf[r->head] = p;
+    r->head = (r->head + 1) % QLAB_CAP;
+    r->len++;
+
+    return true;
+}
+
+static inline struct dp_packet *
+qlab_deq(struct qlab_ring *r)
+{
+    if (r->len == 0) {
+        return NULL;
+    }
+    struct dp_packet *p = r->buf[r->tail];
+    r->tail = (r->tail + 1) % QLAB_CAP;
+    r->len--;
+    return p;
+}
+
+static inline int
+qlab_total_len(void)
+{
+    int sum = 0;
+    for (int i = 0; i < QLAB_QUEUES; i++) {
+        sum += qlab_q[i].len;
+    }
+    return sum;
+}
+
+/* ✅ Voice toplam len helper (coalesce bypass / ölçüm için) */
+static inline int
+qlab_voice_len(void)
+{
+    return qlab_q[QIDX_VOICE_0].len +
+           qlab_q[QIDX_VOICE_1].len +
+           qlab_q[QIDX_VOICE_2].len;
+}
+
+/* Anlık queue uzunluklarını telemetry yapısına doldur (voice/video/BE toplamları) */
+static void
+qos_lab_update_queue_len_telemetry(void)
+{
+    qos_lab_telemetry_global.q_voice_len =
+        qlab_q[QIDX_VOICE_0].len +
+        qlab_q[QIDX_VOICE_1].len +
+        qlab_q[QIDX_VOICE_2].len;
+
+    qos_lab_telemetry_global.q_video_len =
+        qlab_q[QIDX_VIDEO_0].len +
+        qlab_q[QIDX_VIDEO_1].len;
+
+    qos_lab_telemetry_global.q_be_len =
+        qlab_q[QIDX_BE_0].len +
+        qlab_q[QIDX_BE_1].len +
+        qlab_q[QIDX_SCAV].len;
+
+    qos_lab_telemetry_global.queue_len = qlab_total_len();
+}
+
+/* Global buffer kapasitesi (tüm queue'ların toplamı) */
+static inline int
+qlab_global_cap(void)
+{
+    return QLAB_CAP * QLAB_QUEUES;
+}
+
+/* HWM/LWM: istersen yüzdelik yap (şimdilik FULL strict) */
+static inline int
+qlab_hwm_abs(void)
+{
+    return qlab_global_cap();               /* 512 */
+}
+
+static inline int
+qlab_lwm_abs(void)
+{
+    return (qlab_global_cap() * 90) / 100;  /* 460 */
+}
+
+/* === Drop hesaplama yardımcıları (victim ve normal drop için) === */
+static inline void
+qos_lab_account_drop(struct dp_packet *victim)
+{
+    struct qos_lab_telemetry *t = &qos_lab_telemetry_global;
+    t->dropped_pkts++;
+    t->dropped_bytes += dp_packet_size(victim);
+
+    double total_seen = (double)(t->total_pkts + t->dropped_pkts);
+    if (total_seen > 0) {
+        t->drop_rate = ((double)t->dropped_pkts / total_seen) * 100.0;
+    }
+}
+
+/* En düşük öncelikli kuyruklardan bir paket çıkar (scav → BE → video) */
+/* En düşük öncelikli kuyruklardan bir paket çıkar (scav → BE → video) */
+
+#if 0  /* QoS-LAB: eviction disabled (içeriden drop yok) */
+static struct dp_packet *
+qlab_evict_low_priority_packet(void)
+{
+    int victims[] = { QIDX_SCAV, QIDX_BE_1, QIDX_BE_0, QIDX_VIDEO_1, QIDX_VIDEO_0 };
+
+    for (size_t i = 0; i < sizeof victims / sizeof victims[0]; i++) {
+        int qidx = victims[i];
+        struct dp_packet *p = qlab_deq(&qlab_q[qidx]);
+        if (p) {
+            /* victim drop runstats’e yaz */
+            qos_run_on_drop(dp_packet_size(p));
+
+            VLOG_INFO("[QoS-LAB][EVICT] evicted from q%d", qidx);
+            return p;
+        }
+    }
+    return NULL;
+}
+#endif
+
+static inline bool
+qlab_enq_on_chain(const int *chain, size_t chain_len,
+                  struct dp_packet *p, enum qos_prio hdr_prio)
+{
+    for (size_t i = 0; i < chain_len; i++) {
+        int store_qidx = chain[i];
+        struct qlab_ring *r = &qlab_q[store_qidx];
+
+        if (qlab_enq(r, p)) {
+            if (qos_lab_debug_enq_log) {
+                int tot = 0;
+                for (int _i = 0; _i < QLAB_QUEUES; _i++) {
+                    tot += qlab_q[_i].len;
+                }
+
+                VLOG_INFO("[QoS-LAB][ENQ] hdr_prio=%s store_qidx=%d store_tag=%s ring=%p len=%d tot=%d",
+                          qos_lab_hdr_tag(hdr_prio),
+                          store_qidx,
+                          qos_lab_tag_from_qidx(store_qidx),
+                          (void *)r,
+                          r->len,
+                          tot);
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+
+/* Voice için dinamik enqueue:
+ * - Voice zinciri doluysa düşük öncelikli paket evict edip sesi içeri al.
+ * - Drop/free işi CALLER’da yapılacak (dp_netdev_process_rxq_port). */
+static inline bool
+qlab_enq_voice_dynamic(struct dp_packet *p)
+{
+    if (qlab_enq_on_chain(q_chain_voice,
+                          sizeof q_chain_voice / sizeof q_chain_voice[0],
+                          p, PRIO_VOICE)) {
+        return true;
+    }
+
+    /* Eviction YOK. İçeriden paket düşürme YOK.
+     * Yer yoksa sadece yeni gelen voice drop olur (fiziksel limit). */
+    qos_lab_account_drop(p);
+    VLOG_INFO("[QoS-LAB][VOICE] DROP (no space in any queue)");
+    return false; /* caller dp_packet_delete(p) */
+}
+
+
+static inline bool
+qlab_enq_video_dynamic(struct dp_packet *p)
+{
+    if (qlab_enq_on_chain(q_chain_video,
+                          sizeof q_chain_video / sizeof q_chain_video[0],
+                          p, PRIO_VIDEO)) {
+        return true;
+    }
+    qos_lab_account_drop(p);
+    VLOG_INFO("[QoS-LAB][VIDEO] DROP (no space in video/BE queues)");
+    return false; /* caller dp_packet_delete(p) */
+}
+
+static inline bool
+qlab_enq_be_dynamic(struct dp_packet *p)
+{
+    if (qlab_enq_on_chain(q_chain_be,
+                          sizeof q_chain_be / sizeof q_chain_be[0],
+                          p, PRIO_BE)) {
+        return true;
+    }
+    qos_lab_account_drop(p);
+    VLOG_INFO("[QoS-LAB][BE] DROP (no space in BE queues)");
+    return false; /* caller dp_packet_delete(p) */
+}
+
+/* ============================================================
+ * QoS-LAB: Header-based classification helpers (DSCP / Ports ONLY)
+ * (PCP geçici olarak devre dışı: sürüm uyuşmazlığı)
+ * ============================================================ */
+
+/* VLAN PCP kullanmıyoruz (sürüm farkı). Korumalı stub. */
+static inline int get_vlan_pcp_from_flow(const struct flow *f OVS_UNUSED)
+{
+    return 0;
+}
+
+static inline int get_dscp_from_flow(const struct flow *f)    //DSCP değerini flow'dan al
+{
+    /* IPv4/IPv6: DSCP, nw_tos içinde (OVS flow bunu taşır). */
+    return (f->nw_tos >> 2) & 0x3f;  /* 0..63 */
+}
+
+static enum qos_prio
+classify_packet_by_headers(const struct flow *flow,
+                           const struct dp_packet *pkt OVS_UNUSED)
+{
+    /* ============================================================
+     * 0) CONTROLLER OVERRIDE (reg0)
+     * ============================================================ */
+
+    uint32_t r0 = flow->regs[0];
+
+    if (r0 == 1) {
+        return PRIO_VOICE;
+    } else if (r0 == 2) {
+        return PRIO_VIDEO;
+    } else if (r0 == 3) {
+        return PRIO_BE;
+    }
+
+    /* ============================================================
+     * 1) DSCP tabanlı sınıflandırma
+     * ============================================================ */
+
+    int dscp = get_dscp_from_flow(flow);
+    if (dscp == 46) {                 /* EF (VoIP) */
+        return PRIO_VOICE;
+    }
+    if (dscp >= 34 && dscp <= 46) {   /* AF41..43 ve EF aralığı → video */
+        return PRIO_VIDEO;
+    }
+
+    /* 2) UDP port fallback (eski kurallar) */
+    if (flow->nw_proto == IPPROTO_UDP) {
+        uint16_t sp = ntohs(flow->tp_src);
+        uint16_t dp = ntohs(flow->tp_dst);
+
+        /* SIP + RTP örnek aralığı */
+        if (dp == 5060 || sp == 5060 ||
+            (dp >= 10000 && dp <= 20000)) {
+            return PRIO_VOICE;
+        }
+
+        /* Video port aralığı */
+        if ((dp >= 5000 && dp <= 5005) || (sp >= 5000 && sp <= 5005)) {
+            return PRIO_VIDEO;
+        }
+    }
+
+    return PRIO_BE;
+}
+
+static inline enum qos_prio
+qlab_prio_from_qidx(int qidx)
+{
+    if (qidx == QIDX_VOICE_0 || qidx == QIDX_VOICE_1 || qidx == QIDX_VOICE_2) {
+        return PRIO_VOICE;
+    }
+    if (qidx == QIDX_VIDEO_0 || qidx == QIDX_VIDEO_1) {
+        return PRIO_VIDEO;
+    }
+    return PRIO_BE; /* BE_0, BE_1, SCAV */
+}
+
+/* Mini-DRR ağırlıkları (batch başına alınacak paket sayısı) – eski API (kullanılmıyor) */
+static int qos_sched_w_voice = 8;  //VOICE ağırlığı (batch boyutu)
+static int qos_sched_w_video = 4;  //VIDEO ağırlığı (batch boyutu)
+static int qos_sched_w_be    = 2;  //BE ağırlığı (batch boyutu)
+
+/* ============================================================
+ * QoS-LAB: COALESCE / FLUSH SETTINGS
+ * tot >= threshold olunca toplu drain başlar.
+ * threshold dolmazsa timeout ile yine flush olur (takılmasın diye).
+ * ============================================================ */
+static int qos_lab_flush_threshold   = 400;  /* 400 olunca topluca boşalt */
+static int qos_lab_flush_low         = 0;   /* flush sırasında bunun altına inince dur */
+static int qos_lab_flush_timeout_ms  = 10;   /* 400 olmazsa 10ms’de bir flush */
+
+/* unixctl: qos/lab-sched get|set Nv Nvi Nbe */
+static void
+qos_lab_sched_cmd(struct unixctl_conn *conn, int argc, const char *argv[], void *aux OVS_UNUSED)  //unixctl komutu: qos/lab-sched get|set Nv Nvi Nbe
+{
+    if (argc == 2 && !strcmp(argv[1], "get")) {   //get alt komutu
+        char msg[128];
+        snprintf(msg, sizeof msg, "voice=%d video=%d be=%d",
+                 qos_sched_w_voice, qos_sched_w_video, qos_sched_w_be);
+        unixctl_command_reply(conn, msg);
+        return;
+    }
+    if (argc == 5 && !strcmp(argv[1], "set")) {
+        int v = atoi(argv[2]), vi = atoi(argv[3]), b = atoi(argv[4]);
+        qos_sched_w_voice = v; qos_sched_w_video = vi; qos_sched_w_be = b;
+        unixctl_command_reply(conn, "ok");
+        return;
+    }
+    unixctl_command_reply_error(conn,
+        "usage: qos/lab-sched get | qos/lab-sched set <voice> <video> <be>");
+}
+
+/* --- 2. YARDIMCI FONKSİYONLAR (FLOW & ACTION PARSING) --- */
+
+static void
+qos_lab_reset_flow_telemetry(void)  // Reset flow-related telemetry fields
+{
+    struct qos_lab_telemetry *t = &qos_lab_telemetry_global;
+    t->proto_type[0] = '\0';
+    t->src_ip[0] = '\0';
+    t->dst_ip[0] = '\0';
+    t->src_port = 0;
+    t->dst_port = 0;
+    t->action_type[0] = '\0';
+    t->out_port_name[0] = '\0';
+    t->flow_hash = 0;
+}
+
+static void
+qos_lab_fill_proto_from_flow(const struct flow *flow, struct qos_lab_telemetry *t)   // Fill protocol type from flow
+{
+    if (!flow) {
+        ovs_strlcpy(t->proto_type, "UNKNOWN", sizeof t->proto_type);
+        return;
+    }
+    if (flow->dl_type == htons(ETH_TYPE_ARP)) {
+        ovs_strlcpy(t->proto_type, "ARP", sizeof t->proto_type);
+    } else if (flow->dl_type == htons(ETH_TYPE_IP)) {
+        switch (flow->nw_proto) {
+            case IPPROTO_TCP: ovs_strlcpy(t->proto_type, "TCP", sizeof t->proto_type); break;
+            case IPPROTO_UDP: ovs_strlcpy(t->proto_type, "UDP", sizeof t->proto_type); break;
+            case IPPROTO_ICMP: ovs_strlcpy(t->proto_type, "ICMP", sizeof t->proto_type); break;
+            default: ovs_strlcpy(t->proto_type, "IP", sizeof t->proto_type); break;
+        }
+    } else if (flow->dl_type == htons(ETH_TYPE_IPV6)) {
+        ovs_strlcpy(t->proto_type, "IPv6", sizeof t->proto_type);
+    } else if (ntohs(flow->dl_type) == ETH_TYPE_VLAN) {
+        ovs_strlcpy(t->proto_type, "VLAN", sizeof t->proto_type);
+    } else if (ntohs(flow->dl_type) == ETH_TYPE_MPLS) {
+        ovs_strlcpy(t->proto_type, "MPLS", sizeof t->proto_type);
+    } else {
+        ovs_strlcpy(t->proto_type, "UNKNOWN", sizeof t->proto_type);
+    }
+}
+
+static void
+qos_lab_fill_addr_port_from_flow(const struct flow *flow, struct qos_lab_telemetry *t)  // Fill IP addresses and ports from flow
+{
+    if (!flow) return;
+
+    if (flow->dl_type == htons(ETH_TYPE_IP)) {    // IPv4 ise
+        struct in_addr s, d;     // IPv4 adresleri için
+        s.s_addr = flow->nw_src;    
+        d.s_addr = flow->nw_dst;    // IPv4 adreslerini doldur
+        inet_ntop(AF_INET, &s, t->src_ip, sizeof t->src_ip);    // IPv4 adreslerini string'e çevir
+        inet_ntop(AF_INET, &d, t->dst_ip, sizeof t->dst_ip);    // IPv4 adreslerini string'e çevir
+    } else if (flow->dl_type == htons(ETH_TYPE_IPV6)) {
+        ipv6_string_mapped(t->src_ip, &flow->ipv6_src);     // IPv6 adreslerini string'e çevir
+        ipv6_string_mapped(t->dst_ip, &flow->ipv6_dst);
+    }
+
+    if (flow->nw_proto == IPPROTO_TCP || flow->nw_proto == IPPROTO_UDP) {   
+        t->src_port = ntohs(flow->tp_src);    // Kaynak portu doldur
+        t->dst_port = ntohs(flow->tp_dst);
+    }
+}
+
+static void
+qos_lab_set_flow_hash(uint32_t hash)   // Set flow hash value
+{
+    qos_lab_telemetry_global.flow_hash = hash;   // Flow hash'i ayarla
+}
+
+static void
+qos_lab_set_action(const char *action, odp_port_t out_port, struct netdev *out_dev)   // Set action and output port information
+{
+    struct qos_lab_telemetry *t = &qos_lab_telemetry_global;    // Global telemetry yapısına eriş
+
+    if (action) ovs_strlcpy(t->action_type, action, sizeof t->action_type);
+
+    if (!strcmp(t->action_type, "OUTPUT")) {
+        if (out_dev) {
+            const char *name = netdev_get_name(out_dev);
+            if (name) ovs_strlcpy(t->out_port_name, name, sizeof t->out_port_name);
+            else snprintf(t->out_port_name, sizeof t->out_port_name, "odp:%"PRIu32, out_port);
+        } else if (out_port != ODPP_NONE) {
+            snprintf(t->out_port_name, sizeof t->out_port_name, "odp:%"PRIu32, out_port);
+        }
+    } else if (!strcmp(t->action_type, "DROP")) {
+        t->dropped_pkts++;
+        t->dropped_bytes += 64;
+        ovs_strlcpy(t->out_port_name, "-", sizeof t->out_port_name);
+    }
+
+    double total_seen = (double)(t->total_pkts + t->dropped_pkts);
+    if (total_seen > 0) {
+        t->drop_rate = ((double)t->dropped_pkts / total_seen) * 100.0;
+    }
+}
+
+
+/* --- 3. HESAPLAMA MOTORU (UPDATE FUNCTIONS) --- */
+
+static void
+qos_lab_update_telemetry(uint64_t pkt_size)   //Gecikme, Kalman, Jitter ve MOS hesaplar.
+{
+    static uint64_t last_time_ms = 0;
+    static double prev_delay_ms = 0.0;
+    uint64_t now_ms = time_msec();
+
+    qos_lab_telemetry_global.total_pkts++;
+    qos_lab_telemetry_global.total_bytes += pkt_size;
+
+    /* --- BAŞLANGIÇ AYARLARI (INIT) --- */
+    if (!last_time_ms) {
+        last_time_ms = now_ms;
+        
+        /* Kalman Parametrelerini Başlat */
+        /* Q (0.01): Sistem yavaş değişir varsayımı */
+        /* R (0.1): Ölçümde biraz gürültü olabilir varsayımı */
+        qos_lab_telemetry_global.err_estimate = 1.0;
+        qos_lab_telemetry_global.q_process_noise = 0.01;
+        qos_lab_telemetry_global.r_measure_noise = 0.1;
+        qos_lab_telemetry_global.kalman_latency = 0.0;
+        
+        return;
+    }
+
+    /* Anlık Ham Gecikme */
+    double delay_ms = (double)(now_ms - last_time_ms);
+
+    /* ==========================================================
+     * 🔥 KALMAN FİLTRESİ (GECİKME TAHMİNİ) 
+     * ========================================================== */
+    
+    /* 1. Tahmin (Prediction) */
+    /* Model: Gecikme değişmedi (Önceki değer = Şimdiki tahmin) */
+    double pred_est = qos_lab_telemetry_global.kalman_latency;  // Önceki tahmin değeri
+    double pred_err = qos_lab_telemetry_global.err_estimate + qos_lab_telemetry_global.q_process_noise;  // Tahmin hatası (P) + Sistem gürültüsü (Q)
+
+    /* 2. Kazanç Hesabı (Kalman Gain - K) */
+    /* K = Hata / (Hata + Gürültü) */
+    double K_gain = pred_err / (pred_err + qos_lab_telemetry_global.r_measure_noise);
+
+    /* 3. Düzeltme (Correction / Update) */
+    /* Yeni Değer = Tahmin + K * (Ölçülen - Tahmin) */
+    qos_lab_telemetry_global.kalman_latency = pred_est + K_gain * (delay_ms - pred_est);
+
+    /* 4. Hata Güncelleme */
+    qos_lab_telemetry_global.err_estimate = (1.0 - K_gain) * pred_err;
+
+    /* ========================================================== */
+
+    /* Simple Jitter */
+    qos_lab_telemetry_global.jitter_ms = fabs(delay_ms - qos_lab_telemetry_global.avg_delay_ms);
+
+    /* RFC 1889 Jitter */
+    double diff = fabs(delay_ms - prev_delay_ms);
+    qos_lab_telemetry_global.rfc_1889_jitter += (diff - qos_lab_telemetry_global.rfc_1889_jitter) / 16.0;
+
+    /* EWMA Average */
+    qos_lab_telemetry_global.avg_delay_ms = 0.9 * qos_lab_telemetry_global.avg_delay_ms + 0.1 * delay_ms;
+
+    /* MOS Calculation */
+    double effective_latency = qos_lab_telemetry_global.avg_delay_ms + (qos_lab_telemetry_global.rfc_1889_jitter * 2) + 10.0;
+    double r_factor = 93.2 - (effective_latency / 40.0);
+    if (qos_lab_telemetry_global.drop_rate > 0) r_factor -= (qos_lab_telemetry_global.drop_rate * 2.5);
+    if (r_factor < 0) r_factor = 0;
+    if (r_factor > 100) r_factor = 100;
+
+    double mos = 1.0;
+    if (r_factor > 0) {
+        mos = 1.0 + (0.035 * r_factor) + (r_factor * (r_factor - 60) * (100 - r_factor) * 0.000007);
+    }
+    if (mos < 1.0) mos = 1.0;
+    if (mos > 4.5) mos = 4.5;
+    qos_lab_telemetry_global.mos_score = mos;
+
+    last_time_ms = now_ms;
+    prev_delay_ms = delay_ms;
+}
+
+/* ✅ Flush modelinde doğru gecikme ölçümü: wait_ms (queue bekleme) */
+static void
+qos_lab_update_telemetry_from_wait(double wait_ms)
+{
+    static double prev_wait_ms = 0.0;
+    struct qos_lab_telemetry *t = &qos_lab_telemetry_global;
+
+    /* EWMA avg_delay */
+    t->avg_delay_ms = 0.9 * t->avg_delay_ms + 0.1 * wait_ms;
+
+    /* Simple jitter */
+    t->jitter_ms = fabs(wait_ms - t->avg_delay_ms);
+
+    /* RFC1889 jitter */
+    double diff = fabs(wait_ms - prev_wait_ms);
+    t->rfc_1889_jitter += (diff - t->rfc_1889_jitter) / 16.0;
+
+    /* Kalman: measurement = wait_ms */
+    if (t->err_estimate <= 0.0) {
+        t->err_estimate = 1.0;
+        t->q_process_noise = 0.01;
+        t->r_measure_noise = 0.1;
+        t->kalman_latency = wait_ms;
+    } else {
+        double pred_est = t->kalman_latency;
+        double pred_err = t->err_estimate + t->q_process_noise;
+        double K = pred_err / (pred_err + t->r_measure_noise);
+        t->kalman_latency = pred_est + K * (wait_ms - pred_est);
+        t->err_estimate = (1.0 - K) * pred_err;
+    }
+
+    /* MOS (senin formülün) */
+    double effective_latency = t->avg_delay_ms + (t->rfc_1889_jitter * 2) + 10.0;
+    double r_factor = 93.2 - (effective_latency / 40.0);
+    if (t->drop_rate > 0) r_factor -= (t->drop_rate * 2.5);
+    if (r_factor < 0) r_factor = 0;
+    if (r_factor > 100) r_factor = 100;
+
+    double mos = 1.0;
+    if (r_factor > 0) {
+        mos = 1.0 + (0.035 * r_factor) +
+              (r_factor * (r_factor - 60) * (100 - r_factor) * 0.000007);
+    }
+    if (mos < 1.0) mos = 1.0;
+    if (mos > 4.5) mos = 4.5;
+    t->mos_score = mos;
+
+    prev_wait_ms = wait_ms;
+}
+
+static void
+qos_lab_update_iat(struct qos_lab_telemetry *t)    // Update Inter-Arrival Time (IAT)
+{
+    uint64_t now = time_msec();   // Şimdiki zamanı al
+    if (t->last_arrival_ms > 0) {
+        t->inter_arrival_ms = (double)(now - t->last_arrival_ms);
+    } else {
+        t->inter_arrival_ms = 0.0;
+    }
+    t->last_arrival_ms = (double)now;
+}
+
+static void
+qos_lab_update_queue_telemetry(int enq, int deq)    // Update Queue Telemetry
+{
+    qos_lab_telemetry_global.total_enqueued += enq;
+    qos_lab_telemetry_global.total_dequeued += deq;
+    if (qos_lab_telemetry_global.total_enqueued >= qos_lab_telemetry_global.total_dequeued) {
+        qos_lab_telemetry_global.queue_len = qos_lab_telemetry_global.total_enqueued - qos_lab_telemetry_global.total_dequeued;
+    }
+    qos_lab_telemetry_global.avg_wait_ms = qos_lab_telemetry_global.queue_len * qos_lab_telemetry_global.avg_delay_ms;
+}
+
+static void
+qos_lab_update_cpu_telemetry(void)    
+{
+    struct rusage usage;    // CPU kullanım bilgisi için
+    static struct timeval last_utime = {0}, last_stime = {0};
+    static uint64_t last_wall_ms = 0;  // Son duvar zamanı milisaniye cinsinden
+    static uint64_t last_cycle = 0;    // Son döngü sayacı
+
+    uint64_t now_ms = time_msec();  
+
+    if (getrusage(RUSAGE_THREAD, &usage) == 0) {    // Thread bazlı CPU kullanımı
+        uint64_t wall_diff = now_ms - last_wall_ms;
+        if (last_wall_ms > 0 && wall_diff > 0) {
+            double utime_diff = (usage.ru_utime.tv_sec - last_utime.tv_sec) * 1000.0 + (usage.ru_utime.tv_usec - last_utime.tv_usec) / 1000.0;    
+            double stime_diff = (usage.ru_stime.tv_sec - last_stime.tv_sec) * 1000.0 + (usage.ru_stime.tv_usec - last_stime.tv_usec) / 1000.0;  
+            double cpu_ms = utime_diff + stime_diff;
+            
+            qos_lab_cpu_telemetry_global.cpu_util = (cpu_ms / wall_diff) * 100.0;  // CPU kullanım yüzdesi hesapla
+            qos_lab_cpu_telemetry_global.ctx_switches = usage.ru_nvcsw + usage.ru_nivcsw;
+            
+            /* 🔥 DÜZELTME: NEGATİF KORUMA KİLİDİ EKLENDİ */
+            if (qos_lab_cpu_telemetry_global.cpu_util < 0.0) // Eğer negatif çıkarsa
+                qos_lab_cpu_telemetry_global.cpu_util = 0.0; // Sıfıra sabitle (Zero-Clamping)
+            /* ------------------------------------------- */
+            
+            if (qos_lab_cpu_telemetry_global.cpu_util > 100.0) qos_lab_cpu_telemetry_global.cpu_util = 100.0;
+            
+            qos_lab_cpu_telemetry_global.idle_ratio = 1.0 - (qos_lab_cpu_telemetry_global.cpu_util / 100.0);
+            if (qos_lab_cpu_telemetry_global.idle_ratio < 0.0) qos_lab_cpu_telemetry_global.idle_ratio = 0.0;
+        }
+    }
+
+    uint64_t cycle_end = cycle_counter();  // Döngü sayacını al
+    if (last_cycle > 0) {
+        qos_lab_cpu_telemetry_global.loop_latency_us = (cycle_end - last_cycle) / 1000.0;
+    }
+    last_cycle = cycle_end;
+    last_utime = usage.ru_utime;
+    last_stime = usage.ru_stime;
+    last_wall_ms = now_ms;
+}
+
+static void
+qos_lab_update_mem_telemetry(void)
+{
+    FILE *f = fopen("/proc/self/status", "r");
+    if (f) {
+        char line[128];
+        while (fgets(line, sizeof(line), f)) {
+            if (sscanf(line, "VmRSS: %"SCNu64" kB", &qos_lab_mem_telemetry_global.rss_kb) == 1) continue;
+            if (sscanf(line, "VmSize: %"SCNu64" kB", &qos_lab_mem_telemetry_global.vsz_kb) == 1) continue;
+        }
+        fclose(f);
+    }
+
+    FILE *fm = fopen("/proc/meminfo", "r");
+    if (fm) {
+        char line[128];
+        while (fgets(line, sizeof(line), fm)) {
+            if (sscanf(line, "MemTotal: %"SCNu64" kB", &qos_lab_mem_telemetry_global.total_kb) == 1) break;
+        }
+        fclose(fm);
+    }
+
+    if (qos_lab_mem_telemetry_global.total_kb > 0) {
+        qos_lab_mem_telemetry_global.mem_util = ((double)qos_lab_mem_telemetry_global.rss_kb / (double)qos_lab_mem_telemetry_global.total_kb) * 100.0;
+    }
+}
+
+static void
+qos_lab_cpu_ctx_stats(void)
+{
+    FILE *f = fopen("/proc/self/status", "r");
+    if (!f) return;
+    long vol = 0, nonvol = 0;
+    char line[128];
+    while (fgets(line, sizeof(line), f)) {
+        if (sscanf(line, "voluntary_ctxt_switches: %ld", &vol) == 1) continue;
+        if (sscanf(line, "nonvoluntary_ctxt_switches: %ld", &nonvol) == 1) continue;
+    }
+    fclose(f);
+    VLOG_INFO("[QoS-LAB][CTX] total=%ld voluntary=%ld nonvoluntary=%ld", vol + nonvol, vol, nonvol);
+}
+
+
+
+/* ============================================================
+ * QoS-LAB: RUN-STATS HELPERS (linker fix + tek telemetry)
+ * - Bunlar tanımsız kaldığı için link hatası alıyordun.
+ * ============================================================ */
+
+struct qos_run_stats {
+    bool active;
+
+    uint64_t in_pkts, in_bytes;
+    uint64_t enq_ok_pkts, enq_ok_bytes;
+    uint64_t drop_pkts, drop_bytes;
+    uint64_t deq_pkts, deq_bytes;
+
+    uint64_t deq_voice, deq_video, deq_be;
+
+    uint64_t last_q_len, last_qv, last_qvi, last_qbe;
+
+    double wait_sum_ms, wait_max_ms;
+
+    uint64_t last_ts_ms;
+};
+
+static struct qos_run_stats qos_run_global;
+
+static inline void
+qos_run_reset_window(uint64_t now_ms)
+{
+    memset(&qos_run_global, 0, sizeof qos_run_global);
+    qos_run_global.active = true;
+    qos_run_global.last_ts_ms = now_ms;
+}
+
+static inline void
+qos_run_maybe_start(uint64_t now_ms)
+{
+    if (!qos_run_global.active) {
+        qos_run_reset_window(now_ms);
+    }
+}
+
+/* ENQ giriş: paket geldi */
+static inline void
+qos_run_on_input(enum qos_prio pr, uint64_t pkt_bytes, uint64_t now_ms)
+{
+    qos_run_maybe_start(now_ms);
+
+    qos_run_global.in_pkts++;
+    qos_run_global.in_bytes += pkt_bytes;
+    qos_run_global.last_ts_ms = now_ms;
+
+    /* IAT global (senin telemetry struct’ına yaz) */
+    if (qos_lab_telemetry_global.last_arrival_ms > 0.0) {
+        double last = qos_lab_telemetry_global.last_arrival_ms;
+        qos_lab_telemetry_global.inter_arrival_ms = (double)now_ms - last;
+    } else {
+        qos_lab_telemetry_global.inter_arrival_ms = 0.0;
+    }
+    qos_lab_telemetry_global.last_arrival_ms = (double)now_ms;
+
+    (void) pr; /* ileride class bazlı giriş istatistiği istersen açarsın */
+}
+
+/* ENQ başarılı */
+static inline void
+qos_run_on_enq_ok(uint64_t pkt_bytes)
+{
+    qos_run_maybe_start(time_msec());
+    qos_run_global.enq_ok_pkts++;
+    qos_run_global.enq_ok_bytes += pkt_bytes;
+}
+
+/* DROP (Not: dropped_pkts/bytes hesabını SEN zaten qos_lab_account_drop() ile yapıyorsun) */
+static inline void
+qos_run_on_drop(uint64_t pkt_bytes)
+{
+    qos_run_maybe_start(time_msec());
+    qos_run_global.drop_pkts++;
+    qos_run_global.drop_bytes += pkt_bytes;
+}
+
+/* DEQ (Flush sırasında) */
+static inline void
+qos_run_on_deq(enum qos_prio pr, uint64_t pkt_bytes, double wait_ms, uint64_t now_ms)
+{
+    qos_run_maybe_start(now_ms);
+
+    qos_run_global.deq_pkts++;
+    qos_run_global.deq_bytes += pkt_bytes;
+    qos_run_global.wait_sum_ms += wait_ms;
+    if (wait_ms > qos_run_global.wait_max_ms) {
+        qos_run_global.wait_max_ms = wait_ms;
+    }
+
+    if (pr == PRIO_VOICE) qos_run_global.deq_voice++;
+    else if (pr == PRIO_VIDEO) qos_run_global.deq_video++;
+    else qos_run_global.deq_be++;
+
+    /* ✅ Flush modelinin asıl telemetri güncellemesi burada */
+    qos_lab_update_telemetry_from_wait(wait_ms);
+
+    qos_run_global.last_ts_ms = now_ms;
+}
+
+/* Queue snapshot */
+static inline void
+qos_run_sample_queue(uint64_t q_len, uint64_t qv, uint64_t qvi, uint64_t qbe)
+{
+    qos_run_maybe_start(time_msec());
+    qos_run_global.last_q_len = q_len;
+    qos_run_global.last_qv = qv;
+    qos_run_global.last_qvi = qvi;
+    qos_run_global.last_qbe = qbe;
+
+    /* Telemetry struct’a da yaz (garanti olsun diye) */
+    qos_lab_telemetry_global.queue_len = q_len;
+    qos_lab_telemetry_global.q_voice_len = qv;
+    qos_lab_telemetry_global.q_video_len = qvi;
+    qos_lab_telemetry_global.q_be_len = qbe;
+}
+
+/* Tek satır telemetry emit (senin mevcut unified logger’ını çağırır) */
+/* Flush sonunda: TELEMETRY + CPU + MEM + CTX hepsini bas */
+static inline void
+qos_run_emit_single_telemetry(const char *reason)
+{
+    qos_run_maybe_start(time_msec());
+
+    if (reason && reason[0]) {
+        ovs_strlcpy(qos_lab_telemetry_global.action_type,
+                   reason,
+                   sizeof qos_lab_telemetry_global.action_type);
+    }
+
+    /* 1) Tek satır özet */
+    qos_lab_log_unified_telemetry();
+
+    /* 2) CPU ve 3) MEM satırları (önceden olduğu gibi) */
+    qos_lab_log_cpu_telemetry();
+    qos_lab_log_mem_telemetry();
+
+    /* (İstersen CTX de burada dursun) */
+    qos_lab_cpu_ctx_stats();
+
+    qos_run_global.active = false;
+}
+
+/* --- 4. RAPORLAMA (LOGGING) --- */
+
+static void
+qos_lab_log_unified_telemetry(void)
+{
+    static double qos_lab_baudrate_kbps = 0.0;
+    static uint64_t last_bytes_total = 0;
+    static uint64_t last_baud_ts_ms = 0;
+    
+    /* Değişkenler burada tanımlı */
+    static uint64_t delta_bytes = 0;
+    static uint64_t delta_ms = 0;
+
+    uint64_t now_ms = time_msec();
+    struct qos_lab_telemetry *t = &qos_lab_telemetry_global;
+
+    if (last_baud_ts_ms > 0 && now_ms > last_baud_ts_ms) {
+        delta_bytes = (t->total_bytes >= last_bytes_total) ? (t->total_bytes - last_bytes_total) : 0;
+        delta_ms = now_ms - last_baud_ts_ms;
+        
+        
+        if (delta_ms > 0) { 
+            qos_lab_baudrate_kbps = ((delta_bytes * 8.0) / (delta_ms / 1000.0)) / 1000.0;
+        }
+    }
+    last_bytes_total = t->total_bytes;
+    last_baud_ts_ms = now_ms;
+
+    /* Loglama (Kalman ve diğer her şey dahil) */
+   VLOG_INFO("[QoS-LAB][TELEMETRY] pkts=%"PRIu64" bytes=%"PRIu64" drops=%"PRIu64" "
+          "drop_rate=%.2f%% deltaB=%"PRIu64" deltaT=%"PRIu64"ms "
+          "avg_delay=%.3fms kalman_lat=%.3fms jitter=%.3fms rfc_jitter=%.3fms "
+          "MOS=%.2f iat=%.3fms queue_len=%"PRIu64" "
+          "qv=%"PRIu64" qvi=%"PRIu64" qbe=%"PRIu64" baud=%.2f kbps "
+          "proto=%s src=%s:%u dst=%s:%u action=%s out=%s flow_hash=0x%08"PRIx32,
+          t->total_pkts, t->total_bytes, t->dropped_pkts, t->drop_rate,
+          delta_bytes, delta_ms,
+          t->avg_delay_ms, t->kalman_latency,
+          t->jitter_ms, t->rfc_1889_jitter,
+          t->mos_score, t->inter_arrival_ms,
+          t->queue_len,
+          t->q_voice_len, t->q_video_len, t->q_be_len,
+          qos_lab_baudrate_kbps,
+          t->proto_type[0] ? t->proto_type : "-",
+          t->src_ip[0] ? t->src_ip : "-", t->src_port,
+          t->dst_ip[0] ? t->dst_ip : "-", t->dst_port,
+          t->action_type[0] ? t->action_type : "-",
+          t->out_port_name[0] ? t->out_port_name : "-",
+          t->flow_hash);
+}
+
+static void
+qos_lab_log_cpu_telemetry(void)
+{
+    VLOG_INFO("[QoS-LAB][CPU] util=%.2f%% loop=%.2fus idle=%.2f ctx=%"PRIu64,
+              qos_lab_cpu_telemetry_global.cpu_util,
+              qos_lab_cpu_telemetry_global.loop_latency_us,
+              qos_lab_cpu_telemetry_global.idle_ratio,
+              qos_lab_cpu_telemetry_global.ctx_switches);
+}
+
+static void
+qos_lab_log_mem_telemetry(void)
+{
+    VLOG_INFO("[QoS-LAB][MEM] rss=%"PRIu64"kB vsz=%"PRIu64"kB util=%.2f%%",
+              qos_lab_mem_telemetry_global.rss_kb,
+              qos_lab_mem_telemetry_global.vsz_kb,
+              qos_lab_mem_telemetry_global.mem_util);
+
+    VLOG_INFO("[QoS-LAB] -----------------------------------------------------------------------");
+}
+
+
+static void
+qos_lab_v13_telemetry(struct unixctl_conn *conn, int argc OVS_UNUSED, const char *argv[] OVS_UNUSED, void *aux OVS_UNUSED)
+{
+    char msg[256];
+    snprintf(msg, sizeof msg, "[QoS-LAB] pkts=%"PRIu64" MOS=%.2f", 
+             qos_lab_telemetry_global.total_pkts, qos_lab_telemetry_global.mos_score);
+    unixctl_command_reply(conn, msg);
+}
+
+
+/* --- 5. IPC TETİKLEYİCİSİ (TRIGGER) --- */
+
+void qos_lab_trigger_telemetry_from_ipc(size_t payload_len)
+{
+    VLOG_INFO("[QoS-LAB][IPC] Trigger Called. Payload Len: %"PRIu64, (uint64_t)payload_len);
+
+    struct flow flow;
+    memset(&flow, 0, sizeof flow);
+
+    qos_lab_reset_flow_telemetry();   // Flow telemetry alanlarını sıfırla
+    qos_lab_fill_proto_from_flow(&flow, &qos_lab_telemetry_global);    // Protokol türünü doldur
+    qos_lab_fill_addr_port_from_flow(&flow, &qos_lab_telemetry_global);  // Adres ve port bilgilerini doldur
+    qos_lab_set_flow_hash(flow_hash_5tuple(&flow, 0));      // Flow hash değerini ayarla
+    qos_lab_set_action("IPC-TRIGGER", 0, NULL);         // Eylem türünü ayarla  
+
+    /* İstatistik artırmıyoruz (Double Counting Fix) */
+    
+    qos_lab_update_cpu_telemetry();         // CPU telemetrisini güncelle
+    qos_lab_update_mem_telemetry();         // Bellek telemetrisini güncelle
+
+    VLOG_INFO("[QoS-LAB][IPC] Waiting for real packet on Datapath...");
+    
+    qos_lab_log_cpu_telemetry();         // CPU telemetrisini logla
+    qos_lab_log_mem_telemetry();
+    qos_lab_cpu_ctx_stats();
+
+    qos_lab_trigger_once = true;  // Tek seferlik tetikleme flag'ini ayarla
+}
 
 /* Auto Load Balancing Defaults */
 #define ALB_IMPROVEMENT_THRESHOLD    25
@@ -487,6 +1680,10 @@ struct dp_netdev_port {
     char *type;                 /* Port type as requested by user. */
     char *rxq_affinity_list;    /* Requested affinity of rx queues. */
     enum txq_req_mode txq_requested_mode;
+    /* QoS-LAB custom stats */
+    uint64_t rx_packets;
+    uint64_t rx_bytes;
+
 };
 
 static bool dp_netdev_flow_ref(struct dp_netdev_flow *);
@@ -1642,6 +2839,8 @@ dpif_netdev_init(void)
                               clear_aux = PMD_INFO_CLEAR_STATS,
                               poll_aux = PMD_INFO_SHOW_RXQ,
                               sleep_aux = PMD_INFO_SLEEP_SHOW;
+
+    unixctl_command_register("qos/lab/telemetry", "", 0, 0, qos_lab_v13_telemetry, NULL);
 
     unixctl_command_register("dpif-netdev/pmd-stats-show", "[-pmd core] [dp]",
                              0, 3, dpif_netdev_pmd_info,
@@ -3876,31 +5075,41 @@ static int
 dpif_netdev_flow_from_nlattrs(const struct nlattr *key, uint32_t key_len,
                               struct flow *flow, bool probe)
 {
+    /* QoS-LAB DEBUG: Giriş logu */
+    VLOG_INFO("[QoS-LAB-TRACE] Entered dpif_netdev_flow_from_nlattrs(), key_len=%u", key_len);
+
+    /* 1️⃣ Key -> Flow çevir */
     if (odp_flow_key_to_flow(key, key_len, flow, NULL)) {
         if (!probe) {
-            /* This should not happen: it indicates that
-             * odp_flow_key_from_flow() and odp_flow_key_to_flow() disagree on
-             * the acceptable form of a flow.  Log the problem as an error,
-             * with enough details to enable debugging. */
             static struct vlog_rate_limit rl = VLOG_RATE_LIMIT_INIT(1, 5);
 
             if (!VLOG_DROP_ERR(&rl)) {
                 struct ds s;
-
                 ds_init(&s);
                 odp_flow_format(key, key_len, NULL, 0, NULL, &s, true);
-                VLOG_ERR("internal error parsing flow key %s", ds_cstr(&s));
+                VLOG_ERR("[QoS-LAB-TRACE] internal error parsing flow key %s", ds_cstr(&s));
                 ds_destroy(&s);
             }
         }
-
         return EINVAL;
+    }   /* 👈👈 bu süslü parantez mutlaka olmalı (öncekinde eksikti) */
+
+    /* 2️⃣ IPv4 fixup */
+    if (flow->dl_type == htons(ETH_TYPE_IP) &&
+        flow->nw_src == 0 && flow->nw_dst == 0) {
+        flow->nw_src = htonl(0x0A000001);  // 10.0.0.1
+        flow->nw_dst = htonl(0x0A000002);  // 10.0.0.2
+        flow->nw_proto = IPPROTO_TCP;
+        VLOG_INFO("[QoS-LAB-TRACE] Added dummy IPv4 header (nw_src/nw_dst)");
     }
 
+    /* 3️⃣ Orijinal kısım */
     if (flow->ct_state & DP_NETDEV_CS_UNSUPPORTED_MASK) {
         return EINVAL;
     }
 
+    /* 4️⃣ Başarılı log */
+    VLOG_INFO("[QoS-LAB-TRACE] Flow key parsed successfully (OK)");
     return 0;
 }
 
@@ -5613,73 +6822,373 @@ dp_netdev_pmd_flush_output_packets(struct dp_netdev_pmd_thread *pmd,
     return output_cnt;
 }
 
+/* QoS-LAB: basit "karşı porta" yönlendirme
+ * - rx port (port_no) p1 ise p2’ye, p2 ise p1’e.
+ * - Bu mapping’i senin topolojine göre ayarlayacağız.
+ */
+
+static odp_port_t
+qos_lab_choose_out_port(odp_port_t in_port)
+{
+    const odp_port_t P1 = (odp_port_t)1;
+    const odp_port_t P2 = (odp_port_t)2;
+
+    if (in_port == P1) return P2;
+    if (in_port == P2) return P1;
+    return ODPP_NONE;
+}
+
+/* QoS-LAB: FLUSH sırasında batch'i gerçek porta gönder */
+static void
+qos_lab_tx_batch(struct dp_netdev_pmd_thread *pmd,
+                 odp_port_t outp,
+                 struct dp_packet_batch *batch)
+{
+    struct dp_netdev_port *port;
+
+    if (outp == ODPP_NONE) {
+        dp_packet_delete_batch(batch, true);
+        return;
+    }
+
+    port = dp_netdev_lookup_port(pmd->dp, outp);
+    if (!port) {
+        VLOG_ERR("[QoS-LAB][FWD] invalid odp port %"PRIu32, outp);
+        dp_packet_delete_batch(batch, true);
+        return;
+    }
+
+    /* netdev_send:
+     *  - qid = -1 (default)
+     *  - may_steal = true → netdev packet ownership alabilir
+     */
+    int err = netdev_send(port->netdev, -1, batch, true);
+    if (err) {
+        VLOG_ERR("[QoS-LAB][FWD] netdev_send err=%d", err);
+    }
+
+    /* Paketler gönderildi veya hata oldu → batch’i temizle */
+    dp_packet_delete_batch(batch, true);
+}
+
+/* ========================= QoS-LAB Section 4 =========================
+ * dp_netdev_process_rxq_port(): Header-based classifier + queueing +
+ *                               strict(HWM/LWM) or RR drain to batch
+ * ==================================================================== */
 static int
 dp_netdev_process_rxq_port(struct dp_netdev_pmd_thread *pmd,
                            struct dp_netdev_rxq *rxq,
                            odp_port_t port_no)
 {
-    struct pmd_perf_stats *s = &pmd->perf_stats;
     struct dp_packet_batch batch;
     struct cycle_timer timer;
     int error;
     int batch_cnt = 0;
-    int rem_qlen = 0, *qlen_p = NULL;
-    uint64_t cycles;
 
-    /* Measure duration for polling and processing rx burst. */
     cycle_timer_start(&pmd->perf_stats, &timer);
-
-    pmd->ctx.last_rxq = rxq;
     dp_packet_batch_init(&batch);
 
-    /* Fetch the rx queue length only for vhostuser ports. */
-    if (pmd_perf_metrics_enabled(pmd) && rxq->is_vhost) {
-        qlen_p = &rem_qlen;
+    /* 1) RX: gelen batch'i al */
+    error = netdev_rxq_recv(rxq->rx, &batch, NULL);
+    if (!error) {
+        batch_cnt = dp_packet_batch_size(&batch);
+
+        /* --- FLUSH WINDOW START: bu flush döngüsünün “başlangıcı” ENQ ile başlasın --- */
+        if (!qos_win.active && qlab_total_len() == 0 && batch_cnt > 0) {
+            qos_win.active = true;
+            qos_win.start_ms = time_msec();
+            qos_win.start_bytes = qos_lab_telemetry_global.total_bytes; /* ENQ’dan önce */
+            getrusage(RUSAGE_THREAD, &qos_win.start_ru);
+            qos_win.start_cycle = cycle_counter();
+        }
+
+        /* ENQUEUE: classifica et, kalıcı ring queue'lara koy */
+        for (int i = 0; i < batch_cnt; i++) {
+            struct dp_packet *pkt = batch.packets[i];
+            struct flow flow;
+
+            memset(&flow, 0, sizeof flow);
+            flow_extract(pkt, &flow);
+
+            enum qos_prio pr = classify_packet_by_headers(&flow, pkt);
+
+            uint64_t now_ms = time_msec();
+            qos_run_on_input(pr, dp_packet_size(pkt), now_ms);
+
+            /* Timestamp MUTLAKA enqueue attempt’ten önce */
+            pkt->qos_lab_enq_tstamp_ms = now_ms;
+
+            /* FULL iken non-voice alma (drop + free) */
+            int tot_before = qlab_total_len();
+            bool full = (tot_before >= qlab_hwm_abs());
+
+            if (full && pr != PRIO_VOICE) {
+                qos_lab_account_drop(pkt);
+                qos_run_on_drop(dp_packet_size(pkt));
+                dp_packet_delete(pkt);
+                continue;
+            }
+
+            bool ok = false;
+            qos_lab_reset_flow_telemetry();
+            qos_lab_fill_proto_from_flow(&flow, &qos_lab_telemetry_global);
+            qos_lab_fill_addr_port_from_flow(&flow, &qos_lab_telemetry_global);
+            qos_lab_set_flow_hash(flow_hash_5tuple(&flow, 0));
+
+            if (pr == PRIO_VOICE) {
+                ok = qlab_enq_voice_dynamic(pkt);
+                qos_lab_set_action("ENQ-VOICE", port_no, NULL);
+            } else if (pr == PRIO_VIDEO) {
+                ok = qlab_enq_video_dynamic(pkt);
+                qos_lab_set_action("ENQ-VIDEO", port_no, NULL);
+            } else {
+                ok = qlab_enq_be_dynamic(pkt);
+                qos_lab_set_action("ENQ-BE", port_no, NULL);
+            }
+
+            if (ok) {
+                uint64_t sz = dp_packet_size(pkt);
+
+                /* ✅ Global telemetry sayacı: ENQ'de biriksin */
+                qos_lab_telemetry_global.total_pkts++;
+                qos_lab_telemetry_global.total_bytes += sz;
+                qos_lab_update_iat(&qos_lab_telemetry_global);
+
+                /* Queue telemetry */
+                qos_lab_update_queue_telemetry(1, 0);
+                qos_lab_update_queue_len_telemetry();
+
+                /* senin runstats tarafı */
+                qos_run_on_enq_ok(sz);
+                qos_run_sample_queue(qos_lab_telemetry_global.queue_len,
+                                    qos_lab_telemetry_global.q_voice_len,
+                                    qos_lab_telemetry_global.q_video_len,
+                                    qos_lab_telemetry_global.q_be_len);
+            } else {
+                qos_run_on_drop(dp_packet_size(pkt));
+                dp_packet_delete(pkt);
+            }
+
+        }
     }
 
-    error = netdev_rxq_recv(rxq->rx, &batch, qlen_p);
-    if (!error) {
-        /* At least one packet received. */
-        *recirc_depth_get() = 0;
-        pmd_thread_ctx_time_update(pmd);
-        batch_cnt = dp_packet_batch_size(&batch);
-        if (pmd_perf_metrics_enabled(pmd)) {
-            /* Update batch histogram. */
-            s->current.batches++;
-            histogram_add_sample(&s->pkts_per_batch, batch_cnt);
-            /* Update the maximum vhost rx queue fill level. */
-            if (rxq->is_vhost && rem_qlen >= 0) {
-                uint32_t qfill = batch_cnt + rem_qlen;
-                if (qfill > s->current.max_vhost_qfill) {
-                    s->current.max_vhost_qfill = qfill;
+    /* 2) Flush policy:
+     * - recv başarısız olsa bile FLUSH çalışabilsin
+     * - sadece:
+     *   a) IPC FLUSH geldiğinde
+     *   b) queue FULL (emergency) olduğunda
+     */
+    int tot = qlab_total_len();
+    bool emergency_full = (tot >= qlab_hwm_abs());
+    bool flush_due = (qos_lab_flush_request || emergency_full);
+
+    if (!flush_due || tot == 0) {
+        cycle_timer_stop(&pmd->perf_stats, &timer);
+        return batch_cnt;
+    }
+
+    bool flush_was_requested = qos_lab_flush_request;
+    qos_lab_flush_request = false;
+
+
+    int tot_before_flush = tot;
+
+    /* strict order kanıtı: ilk 5 dequeue class */
+    int order_probe_cnt = 0;
+    char order_probe[64] = {0};
+    size_t order_probe_len = 0;
+
+    uint64_t drained_voice = 0, drained_video = 0, drained_be = 0;
+    int drained_total = 0;
+
+    double wait_sum_ms = 0.0;
+    double wait_max_ms = 0.0;
+
+    for (int iter = 0; iter < 4096; iter++) {
+        dp_packet_batch_init(&batch);
+
+        int order_strict[] = {
+            QIDX_VOICE_0, QIDX_VOICE_1, QIDX_VOICE_2,
+            QIDX_VIDEO_0, QIDX_VIDEO_1,
+            QIDX_BE_0, QIDX_BE_1,
+            QIDX_SCAV
+        };
+
+        for (size_t i = 0;
+             i < sizeof order_strict / sizeof order_strict[0] &&
+             dp_packet_batch_size(&batch) < NETDEV_MAX_BURST;
+             i++) {
+
+            int qidx = order_strict[i];
+
+            while (dp_packet_batch_size(&batch) < NETDEV_MAX_BURST) {
+                struct dp_packet *p = qlab_deq(&qlab_q[qidx]);
+                if (!p) {
+                    break;
                 }
+
+                /* Strict order proof: SADECE gerçekten deq olduysa yaz */
+                if (order_probe_cnt < 5) {
+                    const char *tag = qos_lab_tag_from_qidx(qidx);
+                    if (order_probe_cnt > 0 && order_probe_len < sizeof order_probe - 1) {
+                        order_probe_len += snprintf(order_probe + order_probe_len,
+                                                    sizeof order_probe - order_probe_len,
+                                                    ",");
+                    }
+                    order_probe_len += snprintf(order_probe + order_probe_len,
+                                                sizeof order_probe - order_probe_len,
+                                                "%s", tag);
+                    order_probe_cnt++;
+                }
+
+                /* gerçek bekleme süresi = now - enqueue_ts (GUARD’lı) */
+                uint64_t now_ms = time_msec();
+                uint64_t enq_ms = p->qos_lab_enq_tstamp_ms;
+
+                double wait_ms = 0.0;
+                if (enq_ms && now_ms >= enq_ms) {
+                    wait_ms = (double)(now_ms - enq_ms);
+                } else {
+                    /* timestamp bozuksa 0 say (wrap önlenir) */
+                    wait_ms = 0.0;
+                }
+
+                wait_sum_ms += wait_ms;
+                if (wait_ms > wait_max_ms) wait_max_ms = wait_ms;
+
+                enum qos_prio pr = qlab_prio_from_qidx(qidx);
+                qos_run_on_deq(pr, dp_packet_size(p), wait_ms, now_ms);
+                /* ✅ gecikme/jitter/kalman/MOS artık wait_ms ile güncellensin */
+                
+
+                /* ✅ deq sayacı */
+                qos_lab_update_queue_telemetry(0, 1);
+
+
+                if (pr == PRIO_VOICE) drained_voice++;
+                else if (pr == PRIO_VIDEO) drained_video++;
+                else drained_be++;
+
+                dp_packet_batch_add(&batch, p);
             }
         }
 
-        /* Process packet batch. */
-        int ret = pmd->netdev_input_func(pmd, &batch, port_no);
-        if (ret) {
-            dp_netdev_input(pmd, &batch, port_no);
+        int n = dp_packet_batch_size(&batch);
+        if (n == 0) {
+            break;
         }
 
-        /* Assign processing cycles to rx queue. */
-        cycles = cycle_timer_stop(&pmd->perf_stats, &timer);
-        dp_netdev_rxq_add_cycles(rxq, RXQ_CYCLES_PROC_CURR, cycles);
+        drained_total += n;
 
-        dp_netdev_pmd_flush_output_packets(pmd, false);
-    } else {
-        /* Discard cycles. */
-        cycle_timer_stop(&pmd->perf_stats, &timer);
-        if (error != EAGAIN && error != EOPNOTSUPP) {
-            static struct vlog_rate_limit rl = VLOG_RATE_LIMIT_INIT(1, 5);
+        /* LAB modunda forwarding kapalı: paketleri free et */
+                if (qos_lab_forward_enabled && qos_lab_forward_odp != ODPP_NONE) {
+            /* TX dene; başarısızsa silme fallback */
+            if (!qos_lab_send_batch_to_port(pmd, qos_lab_forward_odp, &batch)) {
+                /* QoS-LAB: gerçek forwarding */
+            odp_port_t outp = qos_lab_choose_out_port(port_no);
+            qos_lab_tx_batch(pmd, outp, &batch);
 
-            VLOG_ERR_RL(&rl, "error receiving data from %s: %s",
-                    netdev_rxq_get_name(rxq->rx), ovs_strerror(error));
+            } else {
+                /* netdev_send kopyalayıp gönderir; artık bizim buffer’ı serbest bırak */
+                dp_packet_delete_batch(&batch, true);
+
+            }
+        } else {
+            /* LAB mod (eski davranış) */
+            /* QoS-LAB: gerçek forwarding */
+            odp_port_t outp = qos_lab_choose_out_port(port_no);
+            qos_lab_tx_batch(pmd, outp, &batch);
+
+        }
+
+
+        /* Queue sample (burst sonrası) */
+        qos_lab_update_queue_len_telemetry();
+        qos_run_sample_queue(qos_lab_telemetry_global.queue_len,
+                             qos_lab_telemetry_global.q_voice_len,
+                             qos_lab_telemetry_global.q_video_len,
+                             qos_lab_telemetry_global.q_be_len);
+
+        if (qlab_total_len() == 0) {
+            break;
         }
     }
 
-    pmd->ctx.last_rxq = NULL;
+    double avg_wait_ms = drained_total ? (wait_sum_ms / (double)drained_total) : 0.0;
 
+    VLOG_INFO("[QoS-LAB][SCHED][FLUSH] reason=%s tot_before=%d drained_total=%d tot_left=%d "
+              "drain(v=%"PRIu64" vi=%"PRIu64" be=%"PRIu64") "
+              "wait(avg=%.3fms max=%.3fms)",
+              flush_was_requested ? "IPC-FLUSH" : "EMERGENCY-FULL",
+              tot_before_flush,
+              drained_total,
+              qlab_total_len(),
+              drained_voice, drained_video, drained_be,
+              avg_wait_ms, wait_max_ms);
+
+    if (order_probe_cnt > 0) {
+        VLOG_INFO("[QoS-LAB][FLUSH-ORDER] first5=%s", order_probe);
+    }
+
+    /* CPU/MEM/CTX (istersen kalsın) */
+    qos_lab_update_cpu_telemetry();
+    qos_lab_update_mem_telemetry();
+    qos_lab_cpu_ctx_stats();
+
+    /* --- FLUSH WINDOW END (tek özet için delta hesapla) --- */
+    uint64_t end_ms = time_msec();
+    uint64_t win_delta_ms = (end_ms > qos_win.start_ms) ? (end_ms - qos_win.start_ms) : 0;
+
+    uint64_t end_bytes = qos_lab_telemetry_global.total_bytes;
+    uint64_t win_delta_bytes = (end_bytes >= qos_win.start_bytes) ? (end_bytes - qos_win.start_bytes) : 0;
+
+    /* window baud */
+    double win_baud_kbps = 0.0;
+    if (win_delta_ms > 0) {
+        win_baud_kbps = ((win_delta_bytes * 8.0) / (win_delta_ms / 1000.0)) / 1000.0;
+    }
+
+    /* window CPU */
+    struct rusage end_ru;
+    getrusage(RUSAGE_THREAD, &end_ru);
+
+    double ut_ms = (end_ru.ru_utime.tv_sec - qos_win.start_ru.ru_utime.tv_sec) * 1000.0
+                + (end_ru.ru_utime.tv_usec - qos_win.start_ru.ru_utime.tv_usec) / 1000.0;
+
+    double st_ms = (end_ru.ru_stime.tv_sec - qos_win.start_ru.ru_stime.tv_sec) * 1000.0
+                + (end_ru.ru_stime.tv_usec - qos_win.start_ru.ru_stime.tv_usec) / 1000.0;
+
+    double cpu_util = 0.0;
+    if (win_delta_ms > 0) {
+        cpu_util = ((ut_ms + st_ms) / (double)win_delta_ms) * 100.0;
+        if (cpu_util < 0.0) cpu_util = 0.0;
+        if (cpu_util > 100.0) cpu_util = 100.0;
+    }
+
+    /* global cpu telemetry’ye yaz (tek satırda gösterilecek) */
+    qos_lab_cpu_telemetry_global = (struct qos_lab_cpu_telemetry){
+        .cpu_util = cpu_util,
+        .loop_latency_us = (cycle_counter() - qos_win.start_cycle) / 1000.0,
+        .idle_ratio = 1.0 - (cpu_util / 100.0),
+        .ctx_switches = qos_lab_cpu_telemetry_global.ctx_switches
+    };
+    if (qos_lab_cpu_telemetry_global.idle_ratio < 0.0) qos_lab_cpu_telemetry_global.idle_ratio = 0.0;
+
+    /* MEM’i de güncelle (tek özet satırına dahil edeceğiz) */
+    qos_lab_update_mem_telemetry();
+
+    /* İstersen bunu unified satıra gömersin; şimdilik pencereyi net gösterelim */
+    VLOG_INFO("[QoS-LAB][WIN] deltaT=%"PRIu64"ms deltaB=%"PRIu64" baud=%.2f kbps cpu=%.2f%% mem=%.2f%%",
+            (uint64_t)win_delta_ms, (uint64_t)win_delta_bytes, win_baud_kbps, cpu_util,
+            qos_lab_mem_telemetry_global.mem_util);
+
+    /* pencereyi kapat */
+    qos_win.active = false;
+
+    /* ✅ TEK SATIR TELEMETRY: tüm ENQ/DEQ run’ından özet */
+    qos_run_emit_single_telemetry(flush_was_requested ? "IPC-FLUSH" : "EMERGENCY-FULL");
+
+    cycle_timer_stop(&pmd->perf_stats, &timer);
     return batch_cnt;
 }
 

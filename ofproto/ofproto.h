@@ -33,6 +33,8 @@
 #include "stp.h"
 #include "lacp.h"
 
+#include "unixctl.h"
+
 #ifdef  __cplusplus
 extern "C" {
 #endif
@@ -582,8 +584,16 @@ void ofproto_ref(struct ofproto *);
 void ofproto_unref(struct ofproto *);
 bool ofproto_try_ref(struct ofproto *);
 
+/* ============================================================
+ * QoS-LAB v13.20 – Custom function prototypes
+ * ============================================================ */
+void qos_lab_v13_add(struct unixctl_conn *conn, int argc, const char **argv, void *aux);
+void qos_lab_v13_stats(struct unixctl_conn *conn, int argc, const char **argv, void *aux);
+
 #ifdef  __cplusplus
 }
 #endif
 
 #endif /* ofproto.h */
+
+
